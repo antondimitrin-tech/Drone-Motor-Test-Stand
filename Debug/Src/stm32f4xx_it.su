@@ -14,3 +14,4 @@
 ../Src/stm32f4xx_it.c:266:6:DMA2_Stream2_IRQHandler	8	static
 ../Src/stm32f4xx_it.c:280:6:DMA2_Stream4_IRQHandler	8	static
 ../Src/stm32f4xx_it.c:294:6:DMA2_Stream7_IRQHandler	8	static
+../Src/stm32f4xx_it.c:307:6:EXTI9_5_IRQHandler	8	static

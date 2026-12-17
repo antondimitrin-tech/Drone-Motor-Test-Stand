@@ -33,6 +33,8 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define BUFFER_SIZE 64
+
+#define CAPTURE_SIZE 32
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -60,6 +62,12 @@ char message[BUFFER_SIZE];
 
 uint16_t throttle = 48; // Initialise throttle to minimum
 uint8_t telem_flag = 1;
+
+uint32_t capture_buffer[CAPTURE_SIZE]; // Initialise array that stores the telemetry periods
+uint8_t volatile n_captured = 0;
+uint8_t volatile dshot_rx_error = 1;
+
+uint32_t rpm = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -89,6 +97,11 @@ int _write(int fd, char* ptr, int len) {
   return -1;
 }
 
+void process_message(char *message) {
+	// Convert message which consists of just the throttle percentage to the value sent in the DShot frame (48 to 2047)
+	throttle = 48 + (atoi(message)*1999)/100;
+}
+
 void process_character(char ch) {
 	static uint32_t length = 0;
 	switch (ch) {
@@ -98,6 +111,10 @@ void process_character(char ch) {
 		// Echo message for debugging
 		uint8_t n = snprintf(message,BUFFER_SIZE,"Received: %s\n", receive_buffer);
 		HAL_UART_Transmit_DMA(&huart1,(uint8_t*)message,n);
+
+		//printf(message);
+
+		process_message(message);
 
 		receive_buffer[0] = '\0';
 		length = 0;
@@ -151,15 +168,32 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart) {
 static uint32_t bit1_ccr;
 static uint32_t bit0_ccr;
 
-void DShot_Init(TIM_HandleTypeDef *htim) // Calculate the ccr register values from the PWM period. This makes the driver portable.
+static uint32_t telem_ccr;
+
+void DShot_Init(TIM_HandleTypeDef *htim) // Calculate the ccr register values from the PWM period for DShot300. This makes the driver portable.
 {
 	uint32_t period = __HAL_TIM_GET_AUTORELOAD(htim) + 1U; // Get PWM period
 
 	bit0_ccr = period * 3U / 8U; // Duty cycle representing 0
 	bit1_ccr = period * 6U / 8U; // Duty cycle representing 1
+
+	// Calculate timer period for a single bit during input capture
+	uint32_t tim_clock = HAL_RCC_GetPCLK2Freq();
+
+	// TIM8 clock doubles if APB2 prescaler is not 1. Currently unnecessary since prescaler is 0.
+	if ((RCC->CFGR & RCC_CFGR_PPRE2) != 0)
+	{
+	    tim_clock *= 2;
+	}
+
+	uint32_t prescaler = htim8.Instance->PSC;
+
+	uint32_t tick_freq = tim_clock/(prescaler + 1);
+
+	telem_ccr = 8U / 3U * tick_freq/1000000U; // Period should be 2.667us for DShot300 telemetry.
 }
 
-void Create_DShot_Frame(uint32_t *pwm_buffer,uint16_t throttle, uint8_t telem_flag) {
+void Create_DShot_Frame(uint32_t *pwm_buffer, uint16_t throttle, uint8_t telem_flag) {
 
 	uint16_t value = (throttle << 1) | telem_flag; // Append the telem_flag bit to throttle. Throttle must be represented by a 11 bit value.
 
@@ -186,52 +220,228 @@ void Send_DShot_Frame(uint16_t throttle, uint8_t telem_flag) {
 }
 
 
-void PWM_to_GPIO_INPUT() {
-	// Stop PWM and DMA
-	HAL_TIM_PWM_Stop_DMA(&htim8, TIM_CHANNEL_3);
+uint32_t PROCESS_DSHOT_TELEM(uint32_t capture_buffer[CAPTURE_SIZE], uint8_t n_captured) {
+	uint8_t bit_value = 0;
 
-	// Reconfigure PA10 as an input
-	GPIO_InitTypeDef GPIO_InitStruct = {0};
+	uint32_t bit_index = 0;
 
-	GPIO_InitStruct.Pin  = GPIO_PIN_8;
-	GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	uint32_t width;
 
-	HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
-}
+	uint32_t telem_frame = 0;
 
-void GPIO_INPUT_to_PWM() {
+	uint32_t gcr_frame = 0;
 
-	GPIO_InitTypeDef GPIO_InitStruct = {0};
+	uint8_t extended_flag = 0;
 
-	GPIO_InitStruct.Pin       = GPIO_PIN_8;
-	GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
-	GPIO_InitStruct.Pull      = GPIO_NOPULL;
-	GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_HIGH;
-	GPIO_InitStruct.Alternate = GPIO_AF3_TIM8;
+	uint32_t frequency = 0;
 
-	HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
-}
+	for (int i = 0; i+1 < n_captured; ++i) {
 
-// Timer interrup every 1ms triggers sending of DShot300 frame
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
-	if (htim->Instance == TIM4)
-	{
-	    	GPIO_INPUT_to_PWM(); // Switch from telemetry input mode to PWM
-	    	Send_DShot_Frame(throttle, telem_flag);
+		width = (capture_buffer[i+1] - capture_buffer[i] + telem_ccr/2)/telem_ccr;
+
+		telem_frame <<= width;
+
+		if (bit_value) {
+				telem_frame |= (1 << width) - 1;
+		}
+
+		bit_index += width;
+
+		bit_value ^= 1U;
 	}
 
+	width = 21 - bit_index;
+
+	telem_frame <<= width;
+
+	if (bit_value) {
+		telem_frame |= ((1 << width) - 1);
+	}
+
+	gcr_frame = (telem_frame ^ (telem_frame >> 1));
+
+	static const uint8_t gcr_decode[32] = {
+		    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+		    0xFF, 0x09, 0x0A, 0x0B, 0xFF, 0x0D, 0x0E, 0x0F,
+		    0xFF, 0xFF, 0x02, 0x03, 0xFF, 0x05, 0x06, 0x07,
+		    0xFF, 0x00, 0x08, 0x01, 0xFF, 0x04, 0x0C, 0xFF
+		};
+
+	uint8_t symbol3 = gcr_decode[(gcr_frame >> 15) & 0x1F];
+	uint8_t symbol2 = gcr_decode[(gcr_frame >> 10) & 0x1F];
+	uint8_t symbol1 = gcr_decode[(gcr_frame >> 5)  & 0x1F];
+	uint8_t symbol0 = gcr_decode[ gcr_frame        & 0x1F];
+
+	if (symbol3 != 0 && !(symbol3 & 1U)) {
+		extended_flag = 1;
+	}
+
+	if (extended_flag) {
+		printf("Extended DShot");
+		return 0;
+	} else {
+		uint16_t eRPM = (symbol3 << 8) | (symbol2 << 4) | symbol1;
+
+		uint8_t crc = (~(eRPM ^ (eRPM >> 4) ^ (eRPM >> 8))) & 0x0F;
+
+		if (crc == symbol0) {
+
+			if (!(eRPM == 0xFFF)) {
+				frequency = 1000000U/((eRPM & 0x1FF) << (eRPM >> 9));
+			}
+			return frequency;
+		} else {
+			// Handle transmission error
+			return 0;
+		}
+	}
+}
+
+HAL_StatusTypeDef PWM_OUTPUT_to_PWM_INPUT(void) {
+	// Stop the timer counter
+	__HAL_TIM_DISABLE(&htim8);
+
+	// Disable timer DMA requests
+	__HAL_TIM_DISABLE_DMA(&htim8, TIM_DMA_CC3);
+
+	// Disable channel 3
+	CLEAR_BIT(htim8.Instance->CCER, TIM_CCER_CC3E);
+
+	// Set input parameters
+	TIM_IC_InitTypeDef sConfigIC = {0};
+
+	sConfigIC.ICPolarity  = TIM_ICPOLARITY_BOTHEDGE;
+	sConfigIC.ICSelection = TIM_ICSELECTION_DIRECTTI;
+	sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
+	sConfigIC.ICFilter    = 0;
+
+	HAL_TIM_IC_ConfigChannel(&htim8, &sConfigIC, TIM_CHANNEL_3);
+
+	// Set ARR such that it is exceeded after 0.1ms for the timeout.
+	__HAL_TIM_SET_AUTORELOAD(&htim8, 16799);
+	__HAL_TIM_SET_COUNTER(&htim8, 0);
+
+	// Generate update event to set ARR value since ARR preload is enabled.
+	HAL_TIM_GenerateEvent(&htim8, TIM_EVENTSOURCE_UPDATE);
+
+	// Set DMA mode to peripheral to memory
+
+	hdma_tim8_ch3.Init.Direction = DMA_PERIPH_TO_MEMORY;
+
+
+	if (HAL_DMA_Init(&hdma_tim8_ch3) != HAL_OK) {
+	      return HAL_ERROR;
+	  }
+
+	// Ensure capture/compare requests occur on capture events
+	CLEAR_BIT(htim8.Instance->CR2, TIM_CR2_CCDS);
+
+	// Clear any existing capture/compare flags
+	__HAL_TIM_CLEAR_FLAG(&htim8, TIM_FLAG_UPDATE | TIM_FLAG_CC3 | TIM_FLAG_CC3OF);
+
+	// Enable timer update event. This lets us trigger a timeout when ARR is exceeded.
+	__HAL_TIM_ENABLE_IT(&htim8, TIM_IT_UPDATE);
+
+
+	return HAL_OK;
+}
+
+HAL_StatusTypeDef PWM_INPUT_to_PWM_OUTPUT(void) {
+	// Stop the timer counter
+	__HAL_TIM_DISABLE(&htim8);
+
+	// Disable timer DMA requests
+	__HAL_TIM_DISABLE_DMA(&htim8, TIM_DMA_CC3);
+
+	// Disable channel 3
+	CLEAR_BIT(htim8.Instance->CCER, TIM_CCER_CC3E);
+
+	// Set output parameters
+	TIM_OC_InitTypeDef sConfigOC = {0};
+
+	sConfigOC.OCMode       = TIM_OCMODE_PWM1;
+	sConfigOC.Pulse        = 0;
+	sConfigOC.OCPolarity   = TIM_OCPOLARITY_LOW;
+	sConfigOC.OCNPolarity  = TIM_OCNPOLARITY_HIGH;
+	sConfigOC.OCFastMode   = TIM_OCFAST_DISABLE;
+	sConfigOC.OCIdleState  = TIM_OCIDLESTATE_SET;
+	sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
+
+	HAL_TIM_PWM_ConfigChannel(&htim8, &sConfigOC, TIM_CHANNEL_3);
+
+	// Set ARR back to 559
+	__HAL_TIM_SET_AUTORELOAD(&htim8, 0x22F);
+	__HAL_TIM_SET_COUNTER(&htim8, 0);
+
+	// Generate update event to set ARR value since ARR preload is enabled.
+	HAL_TIM_GenerateEvent(&htim8, TIM_EVENTSOURCE_UPDATE);
+
+	// Set DMA mode to peripheral to memory
+
+	hdma_tim8_ch3.Init.Direction = DMA_MEMORY_TO_PERIPH;
+
+
+	if (HAL_DMA_Init(&hdma_tim8_ch3) != HAL_OK)
+	  {
+	      return HAL_ERROR;
+	  }
+
+	// Clear any existing capture/compare flags
+	__HAL_TIM_CLEAR_FLAG(&htim8, TIM_FLAG_UPDATE | TIM_FLAG_CC3 | TIM_FLAG_CC3OF);
+
+	return HAL_OK;
 }
 
 // Once DMA stops loading CCR values into preload (2 periods after the frame is loaded) switch to GPIO input to receive telemetry
 void HAL_TIM_PWM_PulseFinishedCallback(TIM_HandleTypeDef *htim)
 {
-    if (htim->Instance == TIM8 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_3)
-    {
-    	PWM_to_GPIO_INPUT();
+    if (htim->Instance == TIM8 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_3) {
+        if (PWM_OUTPUT_to_PWM_INPUT() != HAL_OK) {
+            dshot_rx_error = 1;
+            return;
+        }
+
+        if (HAL_TIM_IC_Start_DMA(&htim8,TIM_CHANNEL_3,capture_buffer,CAPTURE_SIZE) != HAL_OK) {
+            dshot_rx_error = 1;
+        }
     }
 
+
 }
+
+// Timer interrup every 1ms triggers sending of DShot frame
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+	if (htim->Instance == TIM4) {
+	    	Send_DShot_Frame(throttle, telem_flag);
+	}
+
+	// Bidirectional DShot telemetry timeout occurs
+	if (htim->Instance == TIM8 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_3) {
+
+		// Disable further timeout interrupts
+		__HAL_TIM_DISABLE_IT(htim, TIM_IT_UPDATE);
+
+		// Disable further capture DMA requests
+		__HAL_TIM_DISABLE_DMA(htim, TIM_DMA_CC3);
+
+		// Determine number of captured edges
+		n_captured = CAPTURE_SIZE -
+		__HAL_DMA_GET_COUNTER(&hdma_tim8_ch3);
+
+		// Stop reception
+		HAL_TIM_IC_Stop_DMA(htim, TIM_CHANNEL_3);
+
+
+		// process received telemetry and calculate motor mechanical rpm
+		rpm = PROCESS_DSHOT_TELEM(capture_buffer, n_captured)/360;
+
+		if (PWM_INPUT_to_PWM_OUTPUT() != HAL_OK) {
+			dshot_rx_error = 1;
+		}
+
+	    }
+}
+
 
 /* USER CODE END 0 */
 
@@ -275,9 +485,11 @@ int main(void)
 
   DShot_Init(&htim8);
 
+  // Enable NVIC interrupt for when PC8 is switched to GPIO for DShot telemetry
+  HAL_NVIC_SetPriority(EXTI9_5_IRQn, 1, 0);
+  HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
 
-
-  uint32_t now = 0, next_tick = 1000, loop_count = 0, next_tx = 1000, tx_cnt = 1;
+  uint32_t now = 0, next_tick = 1000;
 
   printf("Starting\n");
 
@@ -296,16 +508,14 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-	  loop_count++;
-	  	  	  now = HAL_GetTick();
-	  	  	  if (now >= next_tick) {
-	  	  		  next_tick = now + 1000;
-	  	  	  	  //printf("Tick: %lu\n", now / 1000);
-	  	  	  	  sprintf(tx_buffer, "Loop Count: %lu\n", loop_count); // Allocate BUFFER_SIZE to tx_buffer so that no unintended memory entries are sent
-	  	  	  	  HAL_UART_Transmit_DMA(&huart1,(uint8_t*)tx_buffer,sizeof(tx_buffer) - 1); // tx_buffer is a space in memory allocated to be sent via DMA at baud rate
-	  	  	  	  //printf("Loop Count: %lu\n", loop_count);
-	  	  		  loop_count = 0;
-	  	  	  }
+	now = HAL_GetTick();
+	if (now >= next_tick) {
+		next_tick = now + 1000;
+
+		sprintf(tx_buffer, "RPM = %lu\n", rpm);
+		HAL_UART_Transmit_DMA(&huart1,(uint8_t*)tx_buffer,sizeof(tx_buffer) - 1); // tx_buffer is a space in memory allocated to be sent via DMA at baud rate
+
+	  }
   }
   /* USER CODE END 3 */
 }
