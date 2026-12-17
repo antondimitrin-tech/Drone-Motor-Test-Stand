@@ -23,6 +23,7 @@
 /* USER CODE BEGIN Includes */
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -60,14 +61,14 @@ uint8_t dma_buffer[BUFFER_SIZE];
 
 char message[BUFFER_SIZE];
 
-uint16_t throttle = 48; // Initialise throttle to minimum
-uint8_t telem_flag = 1;
+uint16_t volatile throttle = 0; // Initialise throttle to minimum
+uint8_t telem_flag = 0;
 
 uint32_t capture_buffer[CAPTURE_SIZE]; // Initialise array that stores the telemetry periods
 uint8_t volatile n_captured = 0;
-uint8_t volatile dshot_rx_error = 1;
+uint8_t volatile dshot_rx_error = 0;
 
-uint32_t rpm = 0;
+uint32_t volatile rpm = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -98,8 +99,35 @@ int _write(int fd, char* ptr, int len) {
 }
 
 void process_message(char *message) {
-	// Convert message which consists of just the throttle percentage to the value sent in the DShot frame (48 to 2047)
-	throttle = 48 + (atoi(message)*1999)/100;
+
+	char static send[BUFFER_SIZE];
+	uint8_t n;
+
+	if (strcmp(message, "arm") == 0) {
+			throttle = 0;
+
+			n = snprintf(send,BUFFER_SIZE,"armed\n");
+
+	} else {// Convert message which consists of just the throttle percentage to the value sent in the DShot frame (48 to 2047)
+		uint8_t throttle_percent = atoi(message);
+
+		if (throttle_percent <= 100) {
+
+
+			throttle = 48 + (throttle_percent*1999)/100;
+			//printf("%u percent throttle entered\n",throttle_percent);
+
+
+			n = snprintf(send,BUFFER_SIZE,"%u percent throttle entered\n",throttle_percent);
+
+		} else{
+			//printf("Invalid throttle entered\n");
+			n = snprintf(send,BUFFER_SIZE,"Invalid throttle entered\n");
+
+		}
+	}
+	HAL_UART_Transmit_DMA(&huart1,(uint8_t*)send,n);
+
 }
 
 void process_character(char ch) {
@@ -109,12 +137,12 @@ void process_character(char ch) {
 	case '\r':
 	case '\n':
 		// Echo message for debugging
-		uint8_t n = snprintf(message,BUFFER_SIZE,"Received: %s\n", receive_buffer);
-		HAL_UART_Transmit_DMA(&huart1,(uint8_t*)message,n);
+		// uint8_t n = snprintf(message,BUFFER_SIZE,"Received: %s\n", receive_buffer);
+		// HAL_UART_Transmit_DMA(&huart1,(uint8_t*)message,n);
 
 		//printf(message);
 
-		process_message(message);
+		process_message(receive_buffer);
 
 		receive_buffer[0] = '\0';
 		length = 0;
@@ -190,7 +218,9 @@ void DShot_Init(TIM_HandleTypeDef *htim) // Calculate the ccr register values fr
 
 	uint32_t tick_freq = tim_clock/(prescaler + 1);
 
-	telem_ccr = 8U / 3U * tick_freq/1000000U; // Period should be 2.667us for DShot300 telemetry.
+	telem_ccr = tick_freq/1000000U * 8U / 3U; // Period should be 2.667us for DShot300 telemetry.
+
+	HAL_TIM_Base_Start_IT(&htim4);
 }
 
 void Create_DShot_Frame(uint32_t *pwm_buffer, uint16_t throttle, uint8_t telem_flag) {
@@ -277,7 +307,7 @@ uint32_t PROCESS_DSHOT_TELEM(uint32_t capture_buffer[CAPTURE_SIZE], uint8_t n_ca
 	}
 
 	if (extended_flag) {
-		printf("Extended DShot");
+		// printf("Extended DShot");
 		return 0;
 	} else {
 		uint16_t eRPM = (symbol3 << 8) | (symbol2 << 4) | symbol1;
@@ -292,20 +322,22 @@ uint32_t PROCESS_DSHOT_TELEM(uint32_t capture_buffer[CAPTURE_SIZE], uint8_t n_ca
 			return frequency;
 		} else {
 			// Handle transmission error
+			// printf("DShot Telemetry Error");
 			return 0;
 		}
 	}
 }
 
 HAL_StatusTypeDef PWM_OUTPUT_to_PWM_INPUT(void) {
+	// Disable channel 3
+	CLEAR_BIT(htim8.Instance->CCER, TIM_CCER_CC3E);
+
+	// The following two must come after disabling the channel!
 	// Stop the timer counter
 	__HAL_TIM_DISABLE(&htim8);
 
-	// Disable timer DMA requests
+		// Disable timer DMA requests
 	__HAL_TIM_DISABLE_DMA(&htim8, TIM_DMA_CC3);
-
-	// Disable channel 3
-	CLEAR_BIT(htim8.Instance->CCER, TIM_CCER_CC3E);
 
 	// Set input parameters
 	TIM_IC_InitTypeDef sConfigIC = {0};
@@ -315,7 +347,9 @@ HAL_StatusTypeDef PWM_OUTPUT_to_PWM_INPUT(void) {
 	sConfigIC.ICPrescaler = TIM_ICPSC_DIV1;
 	sConfigIC.ICFilter    = 0;
 
-	HAL_TIM_IC_ConfigChannel(&htim8, &sConfigIC, TIM_CHANNEL_3);
+	if (HAL_TIM_IC_ConfigChannel(&htim8, &sConfigIC, TIM_CHANNEL_3) != HAL_OK) {
+	    return HAL_ERROR;
+	}
 
 	// Set ARR such that it is exceeded after 0.1ms for the timeout.
 	__HAL_TIM_SET_AUTORELOAD(&htim8, 16799);
@@ -347,14 +381,14 @@ HAL_StatusTypeDef PWM_OUTPUT_to_PWM_INPUT(void) {
 }
 
 HAL_StatusTypeDef PWM_INPUT_to_PWM_OUTPUT(void) {
+	// Disable channel 3
+	CLEAR_BIT(htim8.Instance->CCER, TIM_CCER_CC3E);
+
 	// Stop the timer counter
 	__HAL_TIM_DISABLE(&htim8);
 
 	// Disable timer DMA requests
 	__HAL_TIM_DISABLE_DMA(&htim8, TIM_DMA_CC3);
-
-	// Disable channel 3
-	CLEAR_BIT(htim8.Instance->CCER, TIM_CCER_CC3E);
 
 	// Set output parameters
 	TIM_OC_InitTypeDef sConfigOC = {0};
@@ -416,7 +450,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
 	}
 
 	// Bidirectional DShot telemetry timeout occurs
-	if (htim->Instance == TIM8 && htim->Channel == HAL_TIM_ACTIVE_CHANNEL_3) {
+	if (htim->Instance == TIM8) {
 
 		// Disable further timeout interrupts
 		__HAL_TIM_DISABLE_IT(htim, TIM_IT_UPDATE);
@@ -433,7 +467,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
 
 
 		// process received telemetry and calculate motor mechanical rpm
-		rpm = PROCESS_DSHOT_TELEM(capture_buffer, n_captured)/360;
+		rpm = PROCESS_DSHOT_TELEM(capture_buffer, n_captured)* 60/7;
 
 		if (PWM_INPUT_to_PWM_OUTPUT() != HAL_OK) {
 			dshot_rx_error = 1;
@@ -485,19 +519,10 @@ int main(void)
 
   DShot_Init(&htim8);
 
-  // Enable NVIC interrupt for when PC8 is switched to GPIO for DShot telemetry
-  HAL_NVIC_SetPriority(EXTI9_5_IRQn, 1, 0);
-  HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
 
   uint32_t now = 0, next_tick = 1000;
 
   printf("Starting\n");
-
-  HAL_Delay(1000);
-
-  printf("Starting\n");
-
-  HAL_TIM_Base_Start_IT(&htim4);
 
   /* USER CODE END 2 */
 
@@ -512,7 +537,9 @@ int main(void)
 	if (now >= next_tick) {
 		next_tick = now + 1000;
 
-		sprintf(tx_buffer, "RPM = %lu\n", rpm);
+
+
+		sprintf(tx_buffer, "RPM = %lu, error status: %u\n", rpm, dshot_rx_error); // CHANGE
 		HAL_UART_Transmit_DMA(&huart1,(uint8_t*)tx_buffer,sizeof(tx_buffer) - 1); // tx_buffer is a space in memory allocated to be sent via DMA at baud rate
 
 	  }
@@ -633,7 +660,7 @@ static void MX_TIM8_Init(void)
   htim8.Instance = TIM8;
   htim8.Init.Prescaler = 0;
   htim8.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim8.Init.Period = 565;
+  htim8.Init.Period = 559;
   htim8.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
   htim8.Init.RepetitionCounter = 0;
   htim8.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
@@ -661,7 +688,7 @@ static void MX_TIM8_Init(void)
   sConfigOC.OCPolarity = TIM_OCPOLARITY_LOW;
   sConfigOC.OCNPolarity = TIM_OCNPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-  sConfigOC.OCIdleState = TIM_OCIDLESTATE_RESET;
+  sConfigOC.OCIdleState = TIM_OCIDLESTATE_SET;
   sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
   if (HAL_TIM_PWM_ConfigChannel(&htim8, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
   {
